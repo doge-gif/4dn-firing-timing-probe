@@ -14,10 +14,15 @@ float interp_angle(std::uint64_t t_ticks, const EdgeRef& before, const EdgeRef& 
 // the callers pass named values (interp result, cfg.tdc_ref_deg[cyl], cfg.wheel_deg).
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 float to_btdc(float spark_angle, float tdc_ref_deg, float wheel_deg) {
+  // A bracketed spark lies within one rev of its edges, so a couple of folds
+  // always suffice. Bounded so an input that is not (an infinity: -inf + wheel
+  // stays -inf) can never hang the caller; such a result stays outside
+  // [0, wheel) and shows as wrong in the output.
+  constexpr int kMaxFolds = 4;
   float d = tdc_ref_deg - spark_angle;
-  while (d < 0.0f)
+  for (int i = 0; i < kMaxFolds && d < 0.0f; ++i)
     d += wheel_deg;
-  while (d >= wheel_deg)
+  for (int i = 0; i < kMaxFolds && d >= wheel_deg; ++i)
     d -= wheel_deg;
   return d;
 }
