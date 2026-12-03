@@ -8,6 +8,7 @@ add_executable(
     test_config.cpp
     test_timebase.cpp
     test_angle.cpp
+    test_gap_scale.cpp
     test_pickup_track.cpp
     test_stats.cpp
     test_fsm.cpp
@@ -29,6 +30,7 @@ add_executable(
     ${CMAKE_SOURCE_DIR}/src/core/parse.cpp
     ${CMAKE_SOURCE_DIR}/src/core/config.cpp
     ${CMAKE_SOURCE_DIR}/src/core/angle.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/gap_scale.cpp
     ${CMAKE_SOURCE_DIR}/src/core/pickup_track.cpp
     ${CMAKE_SOURCE_DIR}/src/core/stats.cpp
     ${CMAKE_SOURCE_DIR}/src/core/fsm.cpp

@@ -21,7 +21,8 @@ enum class ConfigError : std::uint8_t {
   RpmCeiling,
   StepRange,
   MiscRange,
-  RunModeInvalid
+  RunModeInvalid,
+  GapScale // GAP_SCALE: wrong count, a factor <= 0, or the sync gap no longer stands out
 };
 
 struct LoadResult {

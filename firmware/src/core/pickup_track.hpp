@@ -47,6 +47,12 @@ EdgePattern edge_pattern_from_cfg(const Config& cfg);
 // synced this way (fewer than 3 edges, or no gap stands out).
 float sync_ratio(const EdgePattern& p);
 
+// Whether a rev emitted with edge times `timing` (time-degrees, see
+// core::timing_pattern) still syncs against `ratio` with `margin` to spare
+// either way: its sync gap at least ratio x margin, every other gap at most
+// ratio / margin, each against the larger of the two gaps before it.
+bool sync_stands_out(const EdgePattern& timing, float ratio, float margin);
+
 // Assigns each pickup edge its angle. A gap at least sync_ratio x the larger of
 // the two gaps before it is a sync gap. Searching, a sync gap is only a
 // candidate: it is confirmed when the next one comes exactly one rev of edges

@@ -51,6 +51,18 @@ float sync_ratio(const EdgePattern& p) {
   return std::sqrt(r_sync * r_other);
 }
 
+bool sync_stands_out(const EdgePattern& timing, float ratio, float margin) {
+  if (timing.n < 3 || ratio <= 0.0f)
+    return false;
+  for (std::size_t i = 0; i < timing.n; ++i) {
+    const float r = gap_ratio(timing, i);
+    const bool is_sync = (i + 1 == timing.n);
+    if (is_sync ? r < ratio * margin : r > ratio / margin)
+      return false;
+  }
+  return true;
+}
+
 void SyncTracker::init(const EdgePattern& p) {
   *this = SyncTracker{};
   p_ = p;

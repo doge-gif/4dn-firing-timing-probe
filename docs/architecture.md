@@ -55,6 +55,14 @@ sync gap early or missing where due drops the labels until a rev is confirmed
 again. An unlabelled edge is never bracketed. A speed change never labels an
 edge wrongly; an extra or missing edge can until that rev's sync check.
 
+With `GAP_SCALE` (uneven pulses) the emitter redistributes each rev's period
+over its tooth gaps, one table for the even revs and one for the odd, as an
+engine's compression strokes do over its 720° cycle; the speed is constant
+within a gap, so the bracketing interpolation stays exact. A table is rejected
+at load if it would hide the sync gap from the tracker (with 20 % to spare
+either way), which limits a tooth gap's stretch to about ±25 % on the SRV250
+wheel.
+
 There is no NaN marker for an unknown edge: the RP2040's float routines treat
 NaN as infinity (`PICO_FLOAT_PROPAGATE_NANS` is off), so a NaN angle came out
 of the interpolation as +∞ and hung `to_btdc`'s fold. `to_btdc` is bounded too.
@@ -98,7 +106,8 @@ Two tiers, deliberately split:
   and `kTdcRefDeg[i]`). Change these only for a different engine/board, then
   rebuild.
 - **Run parameters** (`CONFIG.INI` on the USB volume) — `RUN_MODE`, the
-  `SWEEP_*` scalars, optional `HOLD_RPM`, and the `RAMP_*_RPM_PER_S` rates. Read
+  `SWEEP_*` scalars, optional `HOLD_RPM`, the `RAMP_*_RPM_PER_S` rates, and
+  optional `GAP_SCALE` (uneven pulses, 8 factors). Read
   once at boot. A fresh device writes the baked default
   (`firmware/src/default_config.ini`, embedded via C23 `#embed`).
 

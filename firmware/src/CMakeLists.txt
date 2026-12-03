@@ -47,6 +47,7 @@ add_library(
     app/core1_main.cpp
     app/run_modes.cpp
     core/angle.cpp
+    core/gap_scale.cpp
     core/pickup_track.cpp
     core/stats.cpp
     core/csv.cpp

@@ -2,6 +2,7 @@ add_executable(
     hil_selftest
     selftest.cpp
     ${CMAKE_SOURCE_DIR}/src/core/angle.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/gap_scale.cpp
     ${CMAKE_SOURCE_DIR}/src/core/stats.cpp
     ${CMAKE_SOURCE_DIR}/src/core/csv.cpp
     ${CMAKE_SOURCE_DIR}/src/app/run_modes.cpp
@@ -33,6 +34,7 @@ add_executable(
     hil_multicore
     multicore_main.cpp
     ${CMAKE_SOURCE_DIR}/src/core/angle.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/gap_scale.cpp
     ${CMAKE_SOURCE_DIR}/src/core/stats.cpp
     ${CMAKE_SOURCE_DIR}/src/core/csv.cpp
     ${CMAKE_SOURCE_DIR}/src/app/run_modes.cpp
@@ -49,6 +51,7 @@ add_executable(
     hil_ramp
     ramp_main.cpp
     ${CMAKE_SOURCE_DIR}/src/core/angle.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/gap_scale.cpp
     ${CMAKE_SOURCE_DIR}/src/core/csv.cpp
     ${CMAKE_SOURCE_DIR}/src/app/run_modes.cpp
 )
