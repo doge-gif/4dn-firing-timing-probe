@@ -14,7 +14,8 @@ struct EdgeRef {             // an emitted pickup edge in the shared timebase
 // Interpolate the crank angle of an event at time t_ticks between two bracketing edges.
 float interp_angle(std::uint64_t t_ticks, const EdgeRef& before, const EdgeRef& after);
 
-// °BTDC = (tdc_ref - spark_angle) mod wheel, result in [0, wheel).
+// °BTDC = (tdc_ref - spark_angle) mod wheel, result in [0, wheel) for any spark
+// within a few revs of tdc_ref; bounded work for any input.
 float to_btdc(float spark_angle, float tdc_ref_deg, float wheel_deg);
 
 struct DwellResult {

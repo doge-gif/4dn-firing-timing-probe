@@ -4,6 +4,7 @@
 #include "core/angle.hpp"
 #include "core/config.hpp"
 #include "core/csv.hpp"
+#include "core/pickup_track.hpp"
 #include "core/skew.hpp"
 #include "core/stats.hpp"
 #include "core/tach.hpp"
@@ -93,16 +94,12 @@ constexpr std::uint32_t kNoFireMarginRevs = 6;
 // full-range ramp (~20 s at 500 rpm/s).
 constexpr std::uint64_t kRampWallCapUs = 40'000'000; // 40 s
 
-// One captured pickup edge: its time, its intra-rev wheel angle (kept SMALL, in
-// [0,wheel)), and an integer rev index. bracket_pk reconstructs the monotonic
-// spark angle in a b-relative frame from (intra, rev) so a long sweep's large rev
-// count never costs float precision; to_btdc folds the result into [0,wheel). rev
-// stays an exact integer (used for the settle window and the rev-boundary wrap).
-struct PkEdge {
-  std::uint64_t t = 0;
-  float intra = 0.0f; // intra-rev wheel angle [0, wheel)
-  std::uint32_t rev = 0;
-};
+// One captured pickup edge (core/pickup_track.hpp): its time, its intra-rev
+// wheel angle (kept SMALL, in [0,wheel)), an integer rev index, and whether the
+// angle is known. bracket_pk reconstructs the monotonic spark angle in a
+// b-relative frame from (intra, rev) so a long sweep's large rev count never
+// costs float precision; to_btdc folds the result into [0,wheel).
+using core::PkEdge;
 
 // A spark (ignition RISING edge) awaiting bracketing pickup edges. dwell is the
 // charge duration paired by DwellPairer at the spark instant (fall->rise).
@@ -144,8 +141,6 @@ struct Reducer {
   core::TachDiag tach_{}; // per-step sync-lock RPM + input-latency accumulator
 
   // Geometry cache for this step.
-  float intra_angle_[core::kMaxTeeth * 2]{}; // wheel angle of each edge in a rev
-  std::size_t edges_per_rev_ = 0;
   float wheel_deg_ = 360.0f;
   std::uint32_t settle_revs_ = 0;
   std::uint32_t step_rev0_ = 0; // sync-rev index at the current step's entry
@@ -154,19 +149,12 @@ struct Reducer {
   std::uint8_t cyl_count_ = 1;
   const core::Config* cfg_ = nullptr;
 
-  // Sync-gap tooth-0 alignment (self-healing; config-derived threshold). The
-  // largest inter-edge gap is the sync gap; crossing it re-aligns intra_idx_ to 0
-  // and bumps sync_rev_ every revolution, so a spurious startup edge or any single
-  // miscount corrupts at most one rev instead of shifting the whole map. Replaces
-  // the fragile "first captured edge == tooth-0, index == pk_total_" assumption
-  // (which the raw capture proved wrong -- pk[0] is a spurious startup edge).
-  std::uint64_t last_pk_t_ = 0;
-  bool have_last_pk_ = false;
-  float sync_thresh_deg_ = 0.0f;        // from cfg (build_intra_table)
-  std::uint64_t sync_thresh_ticks_ = 0; // sync_thresh_deg_ scaled to this step's rpm
-  std::size_t intra_idx_ = 0;           // edge index within the current rev
-  std::uint32_t sync_rev_ = 0;          // revs since the first sync gap
-  bool synced_ = false;                 // a sync gap has been seen -> angles valid
+  // Sync-gap tooth-0 alignment (self-healing; core::SyncTracker): the sync gap is
+  // found by its ratio to the gaps before it, then counted every rev, so a spurious
+  // startup edge or any miscount costs at most a rev of unknown edges and never
+  // shifts the map. Replaces the fragile "first captured edge == tooth-0, index ==
+  // pk_total_" assumption (the raw capture proved pk[0] is a spurious startup edge).
+  core::SyncTracker sync_{};
 
   // Per-channel capture-clock skew correction. Each capture SM's counter PAUSES
   // ~2.75 counts while handling an edge (mov/in/in/push don't decrement it), so a
@@ -192,105 +180,20 @@ inline int skew_ch_idx(std::uint8_t ch) {
   return -1;
 }
 
-// Config-derived sync-gap threshold (degrees). The pickup's largest inter-EDGE
-// angular gap is the sync gap (SRV250: 170 deg, tooth-3 trailing -> tooth-0
-// leading); the largest NON-sync gap is the widest inter-tooth gap (50 deg). Any
-// gap wider than the midpoint of those two is unambiguously the sync gap. Derived
-// purely from cfg.teeth -- nothing hardcoded. 0 if geometry is degenerate (which
-// disables sync detection -> the pipeline simply never brackets, never lies).
-float sync_thresh_deg_from_cfg(const core::Config& cfg) {
-  std::size_t tc = cfg.tooth_count > core::kMaxTeeth ? core::kMaxTeeth : cfg.tooth_count;
-  if (tc < 2)
-    return 0.0f;
-  const float wheel = cfg.wheel_deg > 0.0f ? cfg.wheel_deg : 360.0f;
-  float edges[core::kMaxTeeth * 2];
-  std::size_t n = 0;
-  for (std::size_t i = 0; i < tc; ++i) {
-    edges[n++] = cfg.teeth[i].leading_deg;
-    edges[n++] = cfg.teeth[i].trailing_deg;
-  }
-  float largest = 0.0f, second = 0.0f;
-  for (std::size_t i = 0; i < n; ++i) {
-    const float g = (i + 1 < n) ? (edges[i + 1] - edges[i]) : (edges[0] + wheel - edges[i]);
-    if (g > largest) {
-      second = largest;
-      largest = g;
-    } else if (g > second) {
-      second = g;
-    }
-  }
-  return 0.5f * (largest + second);
-}
-
-// Convert a sync-gap threshold in wheel-degrees to capture-count ticks at `rpm`.
-// Gaps scale with rpm; the threshold tracks so detection is rpm-independent in
-// effect. Lenient by construction (midpoint of the two largest gaps), so it stays
-// correct even if the actual rpm drifts from commanded within a rev. sync_deg and
-// wheel_deg are both wheel-frame degrees; the proper fix is a strong Deg units type
-// threaded through the angle math (deferred as a larger change), so a swap is for now
-// guarded only by the named call site.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-std::uint64_t sync_thresh_ticks(float sync_deg, float wheel_deg, std::uint32_t rpm) {
-  if (sync_deg <= 0.0f || rpm == 0)
-    return 0;
-  const double rev_ticks = (60.0e6 / double(rpm)) * double(kCaptureCountsPerUs);
-  const double wheel = wheel_deg > 0.0f ? double(wheel_deg) : 360.0;
-  return static_cast<std::uint64_t>(double(sync_deg) / wheel * rev_ticks);
-}
-
 // Flatten the config's tooth spans into the per-edge intra-revolution angle table
 // (leading = rising, trailing = falling), the same order the pickup emits edges.
 void build_intra_table(Reducer& rd, const core::Config& cfg) {
   rd.cfg_ = &cfg;
   rd.wheel_deg_ = cfg.wheel_deg;
   rd.cyl_count_ = cfg.cyl_count ? cfg.cyl_count : 1;
-  std::size_t tc = cfg.tooth_count;
-  if (tc > core::kMaxTeeth)
-    tc = core::kMaxTeeth;
-  std::size_t n = 0;
-  for (std::size_t i = 0; i < tc; ++i) {
-    rd.intra_angle_[n++] = cfg.teeth[i].leading_deg;
-    rd.intra_angle_[n++] = cfg.teeth[i].trailing_deg;
-  }
-  rd.edges_per_rev_ = n;
-  rd.sync_thresh_deg_ = sync_thresh_deg_from_cfg(cfg); // per-rpm ticks set in run_step
+  rd.sync_.init(core::edge_pattern_from_cfg(cfg));
 }
 
-// Find the bracketing pair (before,after) around spark_t in a pickup-edge ring
-// window and return the spark angle IN A b-RELATIVE FRAME (b's rev == 0), or NaN
-// if not yet bracketable (the trailing edge has not been captured, or the leading
-// edge aged out). The b-relative frame keeps the interpolation in small angles
-// regardless of how many revs the run has accumulated; the caller's to_btdc folds
-// mod wheel, so the dropped b.rev*wheel offset does not change the result. `a` is
-// b's rev or exactly one ahead, so a.intra + (a.rev-b.rev)*wheel is monotonic vs
-// b.intra. Operates on the raw ring + running total so BOTH the stepped Reducer
-// and the ramp RampReducer share the exact same math. Hot path. The three numeric
-// params (pk_total, wheel_deg, spark_t) are distinct quantities; the proper guard is
-// the deferred Ticks/Deg units layer, so for now the two callers pass named values.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-float __time_critical_func(bracket_pk)(const PkEdge* pk, std::uint32_t pk_total, float wheel_deg,
-                                       std::uint64_t spark_t, std::uint32_t& rev_out) {
-  const std::uint32_t valid = (pk_total < kPkRingCap) ? pk_total : kPkRingCap;
-  if (valid < 2)
-    return NAN;
-  const std::uint32_t oldest = pk_total - valid; // absolute index of oldest kept
-  for (std::uint32_t k = oldest; k + 1 < pk_total; ++k) {
-    const PkEdge& b = pk[k % kPkRingCap];
-    const PkEdge& a = pk[(k + 1) % kPkRingCap];
-    if (b.t <= spark_t && spark_t < a.t) {
-      core::EdgeRef before{b.t, b.intra};
-      core::EdgeRef after{a.t, a.intra + float(a.rev - b.rev) * wheel_deg};
-      rev_out = b.rev;
-      return core::interp_angle(spark_t, before, after);
-    }
-  }
-  return NAN;
-}
-
-// Stepped-Reducer adapter over bracket_pk (kept for call-site readability).
-float __time_critical_func(bracket_angle)(const Reducer& rd, std::uint64_t spark_t,
-                                          std::uint32_t& rev_out) {
-  return bracket_pk(rd.pk_, rd.pk_total_, rd.wheel_deg_, spark_t, rev_out);
+// The spark's angle between two known pickup edges (core::bracket_pk); false if
+// not bracketable yet, or not by two known edges. Shared by both reducers.
+template <typename Rd>
+bool bracket_spark(const Rd& rd, std::uint64_t spark_t, float& ang, std::uint32_t& rev_out) {
+  return core::bracket_pk(rd.pk_, kPkRingCap, rd.pk_total_, rd.wheel_deg_, spark_t, ang, rev_out);
 }
 
 // Try to resolve every pending spark for one cylinder against the current pickup
@@ -304,8 +207,8 @@ void __time_critical_func(resolve_pending)(Reducer& rd, std::uint8_t cyl) {
   for (std::size_t i = 0; i < rd.npend_[cyl]; ++i) {
     PendingSpark& s = rd.pend_[cyl][i];
     std::uint32_t rev = 0;
-    float ang = bracket_angle(rd, s.t, rev);
-    if (std::isnan(ang)) {
+    float ang = 0.0f;
+    if (!bracket_spark(rd, s.t, ang, rev)) {
       // Not bracketable. If the spark predates the retained window it can never
       // be resolved -> drop it. Otherwise keep it for the next drain.
       if (valid >= 2 && s.t < oldest_t) {
@@ -374,33 +277,14 @@ void __time_critical_func(process_batch)(Reducer& rd, const hal::CaptureEvent* e
       ++rd.ch_edges_[ci];
     }
     if (e.ch == kPickupChId) {
-      // SYNC-GAP alignment (self-healing): the 170-deg sync gap (tooth-3 trailing
-      // -> tooth-0 leading) is the largest inter-edge gap; crossing it re-aligns
-      // intra_idx_ to 0 and bumps sync_rev_, re-deriving tooth-0 every revolution.
-      const bool is_sync = rd.have_last_pk_ && rd.sync_thresh_ticks_ &&
-                           (ct - rd.last_pk_t_) >= rd.sync_thresh_ticks_;
-      rd.last_pk_t_ = ct;
-      rd.have_last_pk_ = true;
-      if (is_sync) {
-        rd.intra_idx_ = 0;
-        if (rd.synced_)
-          ++rd.sync_rev_; // a full rev completed since the previous sync
-        rd.synced_ = true;
-      } else if (rd.synced_) {
-        ++rd.intra_idx_;
-      }
-      PkEdge& slot = rd.pk_[rd.pk_total_ % kPkRingCap];
-      slot.t = ct;
-      slot.rev = rd.sync_rev_;
-      if (rd.synced_ && rd.intra_idx_ < rd.edges_per_rev_) {
-        slot.intra = rd.intra_angle_[rd.intra_idx_]; // small; rev kept separately
-        // Tooth-0's RISING (leading) edge is intra index 0 -> tach latency ref.
-        if (rd.intra_idx_ == 0 && e.rising) {
-          rd.last_tooth0_t_ = ct;
-          rd.have_tooth0_ = true;
-        }
-      } else {
-        slot.intra = NAN; // not yet synced, or a glitch overran the rev -> unbracketable
+      // SYNC-GAP alignment (self-healing; core::SyncTracker): labels the edge with
+      // its wheel angle and rev, or leaves it unknown (unbracketable) until synced.
+      const core::SyncTracker::Labelled l = rd.sync_.on_edge(ct);
+      rd.pk_[rd.pk_total_ % kPkRingCap] = l.edge;
+      // Tooth-0's RISING (leading) edge is intra index 0 -> tach latency ref.
+      if (l.edge.known && l.idx == 0 && e.rising) {
+        rd.last_tooth0_t_ = ct;
+        rd.have_tooth0_ = true;
       }
       ++rd.pk_total_;
       continue;
@@ -492,7 +376,7 @@ void drain_stale(hal::Capture& capt) {
 
 // Reset a Reducer's PER-STEP reduction state (Welford, sample buffers, sample
 // counts, pending sparks) while PRESERVING the continuous pickup-edge history and
-// SYNC-GAP alignment (pk_/pk_total_/intra_idx_/sync_rev_). The pattern runs
+// SYNC-GAP alignment (pk_/pk_total_/sync_). The pattern runs
 // uninterrupted across the whole sweep and re-syncs every rev, so alignment is
 // continuous; step_rev0_ records the sync-rev at step entry so the settle window is
 // measured from the step, not the run.
@@ -508,7 +392,7 @@ void begin_step(Reducer& rd) {
   // mean of every prior rpm instead of the current step, and mean_sys_latency_us
   // is likewise sweep-cumulative (also drops the interval straddling the step).
   rd.tach_.reset();
-  rd.step_rev0_ = rd.sync_rev_;
+  rd.step_rev0_ = rd.sync_.rev();
 }
 
 // Run one RPM step against the SHARED sweep Reducer `rd`: gather samples for every
@@ -521,7 +405,6 @@ bool run_step(hal::SoftPattern& pg, hal::Capture& capt, const app::SteppedSchedu
               Reducer& rd, std::uint32_t rpm) {
   begin_step(rd);
   rd.rpm_cmd_ = rpm; // stamped into every row this step (see reduce_row)
-  rd.sync_thresh_ticks_ = sync_thresh_ticks(rd.sync_thresh_deg_, rd.wheel_deg_, rpm);
   const float rev_us = 60.0e6f / float(rpm ? rpm : 1);
   // Settle in revs (config sweep_settle_revs). Emission is continuous across the whole
   // sweep, so the ignitor never loses sync between steps -- only its rpm estimate
@@ -636,8 +519,6 @@ struct RampReducer {
   RampPending pend_[core::kMaxCylinders][kMaxPending]{};
   std::size_t npend_[core::kMaxCylinders]{};
 
-  float intra_angle_[core::kMaxTeeth * 2]{};
-  std::size_t edges_per_rev_ = 0;
   float wheel_deg_ = 360.0f;
   std::uint8_t cyl_count_ = 1;
   const core::Config* cfg_ = nullptr;
@@ -650,15 +531,9 @@ struct RampReducer {
   bool have_tooth0_ = false;
   std::uint32_t cur_rev_period_us_ = 0;
 
-  // Sync-gap tooth-0 alignment (self-healing; see Reducer). sync_thresh_ticks_ is
-  // refreshed each loop from the commanded rpm (the ramp's rpm moves continuously).
-  std::uint64_t last_pk_t_ = 0;
-  bool have_last_pk_ = false;
-  float sync_thresh_deg_ = 0.0f;
-  std::uint64_t sync_thresh_ticks_ = 0;
-  std::size_t intra_idx_ = 0;
-  std::uint32_t sync_rev_ = 0;
-  bool synced_ = false;
+  // Sync-gap tooth-0 alignment (self-healing; see Reducer). Independent of the
+  // commanded rpm, which on a ramp runs up to a rev ahead of the emitted pickup.
+  core::SyncTracker sync_{};
 
   // Commanded RPM (rounded) from the RampSchedule, refreshed each loop and
   // stamped onto every spark captured until the next refresh.
@@ -675,16 +550,7 @@ void build_ramp_intra(RampReducer& rd, const core::Config& cfg) {
   rd.cfg_ = &cfg;
   rd.wheel_deg_ = cfg.wheel_deg;
   rd.cyl_count_ = cfg.cyl_count ? cfg.cyl_count : 1;
-  std::size_t tc = cfg.tooth_count;
-  if (tc > core::kMaxTeeth)
-    tc = core::kMaxTeeth;
-  std::size_t n = 0;
-  for (std::size_t i = 0; i < tc; ++i) {
-    rd.intra_angle_[n++] = cfg.teeth[i].leading_deg;
-    rd.intra_angle_[n++] = cfg.teeth[i].trailing_deg;
-  }
-  rd.edges_per_rev_ = n;
-  rd.sync_thresh_deg_ = sync_thresh_deg_from_cfg(cfg); // ticks refreshed per loop in run_ramp
+  rd.sync_.init(core::edge_pattern_from_cfg(cfg));
 }
 
 // Resolve every pending spark for one cylinder against the current pickup
@@ -698,8 +564,8 @@ void __time_critical_func(resolve_ramp)(RampReducer& rd, std::uint8_t cyl) {
   for (std::size_t i = 0; i < rd.npend_[cyl]; ++i) {
     RampPending& s = rd.pend_[cyl][i];
     std::uint32_t rev = 0;
-    float ang = bracket_pk(rd.pk_, rd.pk_total_, rd.wheel_deg_, s.t, rev);
-    if (std::isnan(ang)) {
+    float ang = 0.0f;
+    if (!bracket_spark(rd, s.t, ang, rev)) {
       if (valid >= 2 && s.t < oldest_t)
         continue; // aged out -> drop (compacted)
       rd.pend_[cyl][w++] = s;
@@ -734,34 +600,16 @@ void __time_critical_func(process_batch_ramp)(RampReducer& rd, const hal::Captur
     }
     if (e.ch == kPickupChId) {
       // Sync-gap alignment (self-healing; same as the stepped Reducer).
-      const bool is_sync = rd.have_last_pk_ && rd.sync_thresh_ticks_ &&
-                           (ct - rd.last_pk_t_) >= rd.sync_thresh_ticks_;
-      rd.last_pk_t_ = ct;
-      rd.have_last_pk_ = true;
-      if (is_sync) {
-        rd.intra_idx_ = 0;
-        if (rd.synced_)
-          ++rd.sync_rev_;
-        rd.synced_ = true;
-      } else if (rd.synced_) {
-        ++rd.intra_idx_;
-      }
-      PkEdge& slot = rd.pk_[rd.pk_total_ % kPkRingCap];
-      slot.t = ct;
-      slot.rev = rd.sync_rev_;
-      if (rd.synced_ && rd.intra_idx_ < rd.edges_per_rev_) {
-        slot.intra = rd.intra_angle_[rd.intra_idx_];
-        // Tooth-0 leading edge (intra index 0, rising) -> revolution period source.
-        if (rd.intra_idx_ == 0 && e.rising) {
-          if (rd.have_tooth0_ && ct > rd.last_tooth0_t_) {
-            const std::uint64_t d = ct - rd.last_tooth0_t_;
-            rd.cur_rev_period_us_ = static_cast<std::uint32_t>(float(d) / kCaptureCountsPerUs);
-          }
-          rd.last_tooth0_t_ = ct;
-          rd.have_tooth0_ = true;
+      const core::SyncTracker::Labelled l = rd.sync_.on_edge(ct);
+      rd.pk_[rd.pk_total_ % kPkRingCap] = l.edge;
+      // Tooth-0 leading edge (intra index 0, rising) -> revolution period source.
+      if (l.edge.known && l.idx == 0 && e.rising) {
+        if (rd.have_tooth0_ && ct > rd.last_tooth0_t_) {
+          const std::uint64_t d = ct - rd.last_tooth0_t_;
+          rd.cur_rev_period_us_ = static_cast<std::uint32_t>(float(d) / kCaptureCountsPerUs);
         }
-      } else {
-        slot.intra = NAN; // not yet synced, or a glitch overran the rev
+        rd.last_tooth0_t_ = ct;
+        rd.have_tooth0_ = true;
       }
       ++rd.pk_total_;
       continue;
@@ -811,7 +659,6 @@ void run_ramp(hal::SoftPattern& pg, hal::Capture& capt, bool up) {
   drain_stale(capt);
   pg.start(cfg, rpm, time_us_64());
   rd.cur_rpm_cmd_ = rpm;
-  rd.sync_thresh_ticks_ = sync_thresh_ticks(rd.sync_thresh_deg_, rd.wheel_deg_, rpm);
 
   // Actively capturing/measuring for the whole ramp: hold off core0 flash writes.
   g_ic.capture_idle.store(false, std::memory_order_release);
@@ -852,7 +699,6 @@ void run_ramp(hal::SoftPattern& pg, hal::Capture& capt, bool up) {
     //    reset). This runs every loop pass, making the ramp a true continuous sweep.
     const std::uint32_t rpm_cmd = rd.cur_rpm_cmd_ ? rd.cur_rpm_cmd_ : 1;
     pg.set_rpm(rpm_cmd);
-    rd.sync_thresh_ticks_ = sync_thresh_ticks(rd.sync_thresh_deg_, rd.wheel_deg_, rpm_cmd);
 
     // 4. Lost-sync watchdog: no pickup edges within a few revs of the
     //    current commanded period -> the pickup/spark stream is dead/desynced.
@@ -910,7 +756,6 @@ void run_hold(hal::SoftPattern& pg, hal::Capture& capt) {
   drain_stale(capt);
   pg.start(cfg, rpm_cmd, time_us_64());
   rd.cur_rpm_cmd_ = rpm_cmd;
-  rd.sync_thresh_ticks_ = sync_thresh_ticks(rd.sync_thresh_deg_, rd.wheel_deg_, rpm_cmd);
 
   g_ic.capture_idle.store(false, std::memory_order_release);
 
@@ -964,7 +809,6 @@ void run_hold(hal::SoftPattern& pg, hal::Capture& capt) {
     }
 
     pg.set_rpm(rpm_cmd);
-    rd.sync_thresh_ticks_ = sync_thresh_ticks(rd.sync_thresh_deg_, rd.wheel_deg_, rpm_cmd);
 
     // Poll BOOTSEL from THIS core inside the pickup sync gap. Throttled + guarded so
     // no emission edge is delayed. Park core0 via the COOPERATIVE handshake, NOT the

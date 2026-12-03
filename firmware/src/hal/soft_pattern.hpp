@@ -21,6 +21,7 @@
 //
 // The owning loop no longer needs to do anything for emission.
 #include "core/config.hpp"
+#include "core/gap_scale.hpp"
 #include "core/types.hpp"
 #include "hardware/gpio.h"
 #include "hardware/sync.h"
@@ -51,19 +52,16 @@ public:
   }
 
   // Begin emitting cfg's tooth pattern at `rpm`, phased so tooth-0 leading (the
-  // first RISING edge) is emitted at now_us. Per-edge intra-rev angles come from
-  // cfg.teeth (leading,trailing order per tooth) -- nothing hardcoded. rpm and now_us
+  // first RISING edge) is emitted at now_us. Per-edge times within the rev come
+  // from cfg.teeth (leading,trailing order per tooth) and cfg.gap_scale (uneven
+  // pulses: one table for the even revs, one for the odd) -- nothing hardcoded. rpm and now_us
   // are distinct quantities (commanded RPM vs a microsecond timestamp); the proper fix
   // is strong Rpm/TimeUs units, deferred as a larger change.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
   void start(const core::Config& cfg, std::uint32_t rpm, std::uint64_t now_us) {
-    wheel_deg_ = cfg.wheel_deg > 0.0f ? cfg.wheel_deg : 360.0f;
-    std::size_t tc = cfg.tooth_count > core::kMaxTeeth ? core::kMaxTeeth : cfg.tooth_count;
-    nedges_ = 0;
-    for (std::size_t i = 0; i < tc; ++i) {
-      edge_ang_[nedges_++] = cfg.teeth[i].leading_deg;
-      edge_ang_[nedges_++] = cfg.teeth[i].trailing_deg;
-    }
+    nedges_ = core::edge_time_fracs(cfg, 0, edge_frac_[0]);
+    (void)core::edge_time_fracs(cfg, 1, edge_frac_[1]);
+    parity_ = 0;
     rpm_ = pending_rpm_ = rpm ? rpm : 1;
     rev_period_us_ = 60.0e6 / double(rpm_);
     rev_start_us_ = now_us;
@@ -110,15 +108,15 @@ private:
     if (++edge_i_ >= nedges_) {
       edge_i_ = 0;
       rev_start_us_ += static_cast<std::uint64_t>(std::llround(rev_period_us_));
+      parity_ ^= 1u; // the 720 deg cycle: even and odd revs alternate
       if (pending_rpm_ != rpm_) {
         rpm_ = pending_rpm_;
         rev_period_us_ = 60.0e6 / double(rpm_);
       }
       // nedges_ is even (2 edges/tooth) so level_ is back to 1 (rising) here.
     }
-    next_edge_us_ =
-        rev_start_us_ + static_cast<std::uint64_t>(std::llround(
-                            double(edge_ang_[edge_i_]) / double(wheel_deg_) * rev_period_us_));
+    next_edge_us_ = rev_start_us_ + static_cast<std::uint64_t>(std::llround(
+                                        double(edge_frac_[parity_][edge_i_]) * rev_period_us_));
   }
 
   // Arm the alarm for next_edge_us_. If that time already passed (we fell behind, or
@@ -146,10 +144,10 @@ private:
   inline static SoftPattern* s_active_ = nullptr; // the instance the alarm ISR services
 
   unsigned pin_ = 0;
-  int alarm_ = -1;                        // claimed hardware alarm (0..3), -1 = none
-  float edge_ang_[core::kMaxTeeth * 2]{}; // per-edge intra-rev angle (deg)
+  int alarm_ = -1;                            // claimed hardware alarm (0..3), -1 = none
+  float edge_frac_[2][core::kMaxTeeth * 2]{}; // per-edge time in its rev / period, [parity]
   std::size_t nedges_ = 0;
-  float wheel_deg_ = 360.0f;
+  unsigned parity_ = 0; // 0 even rev, 1 odd rev (GAP_SCALE's two tables)
   std::uint32_t rpm_ = 1;
   volatile std::uint32_t pending_rpm_ = 1; // written by main loop, read by ISR
   double rev_period_us_ = 0.0;
