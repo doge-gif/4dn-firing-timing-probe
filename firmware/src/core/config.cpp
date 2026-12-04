@@ -134,6 +134,7 @@ LoadResult load_config(std::string_view ini_text) {
   // tooth_count ':'-separated factors > 0 (even revs' tooth gaps, then the odd).
   if (ini.has("GAP_SCALE")) {
     std::string_view v = ini.value_of("GAP_SCALE");
+    const std::size_t want = std::size_t{2} * c.tooth_count;
     std::size_t n = 0;
     while (true) {
       const std::size_t sep = v.find(':');
@@ -143,14 +144,14 @@ LoadResult load_config(std::string_view ini_text) {
       while (!item.empty() && (item.back() == ' ' || item.back() == '\t'))
         item.remove_suffix(1);
       float f = 0.0f;
-      if (n >= 2u * c.tooth_count || !parse_f32(item, f) || !(f > 0.0f))
+      if (n >= want || !parse_f32(item, f) || !(f > 0.0f))
         return err(ConfigError::GapScale);
       c.gap_scale[n++] = f;
       if (sep == std::string_view::npos)
         break;
       v.remove_prefix(sep + 1);
     }
-    if (n != 2u * c.tooth_count)
+    if (n != want)
       return err(ConfigError::GapScale);
     // The rig's own pickup tracking (threshold from the even wheel) must still
     // find the sync gap in both revs, with margin for the emitter's 1 us steps.

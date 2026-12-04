@@ -122,8 +122,13 @@ SyncTracker::Labelled SyncTracker::on_edge(std::uint64_t t) {
   return out;
 }
 
+// The numeric params (cap, total, wheel_deg, t) are distinct quantities; the proper
+// guard is the deferred Ticks/Deg units layer, so for now the callers pass named
+// values (as the in-app bracket_pk this replaces did).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 bool bracket_pk(const PkEdge* ring, std::uint32_t cap, std::uint32_t total, float wheel_deg,
                 std::uint64_t t, float& angle_out, std::uint32_t& rev_out) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   const std::uint32_t valid = (total < cap) ? total : cap;
   if (valid < 2)
     return false;
